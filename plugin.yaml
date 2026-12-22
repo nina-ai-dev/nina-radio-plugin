@@ -4,13 +4,15 @@
 # process at home, in a plugin host of its own in the car (IVX HMI §19; s-5a657c06). Its player is reached by name
 # (service://mpd, Frame: line); the device places it.
 #
-# DRAFT (s-5a657c06 step 2). The manifest keys of §19 (needs, view) and the marketplace entry come in step 4, and
-# targets lists only what has been run on each target: none yet.
-name: radio
+# In the car's form (ivx-docs IVX-HMI §19, 2026-12-22): its view is ivx-plugin's (ivx-hmi plugins/web-radio,
+# WebRadio.View, libweb-radio-view.so); its routes as the view calls them; /ui/state and /ui/events are Core's, not
+# listed under view.ui. targets lists only what has been run on each target: none yet (s-5a657c06 ruling).
+name: web-radio
 kind: full
 category: skills/media
 targets: []
-version: 0.1.0
+version: 0.2.0
+needs: [ivx-view/1, audio-focus/1]
 line: "an internet radio: a fixed list of stations played on the device's music player, a station that gives no sound told apart from a player that is not there"
 module:
   wasm: nina-radio.wasm
@@ -22,7 +24,7 @@ module:
       input_schema: {type: object, properties: {}}
     - name: radio_now
       read: true
-      description: "What the radio is doing: stopped, starting or playing, the station, what the person last asked, and the last warning in plain words."
+      description: "What the radio is doing: stopped, waiting for its turn, starting, playing or paused by the car, the station, what the person last asked, and the last warning in plain words."
       input_schema: {type: object, properties: {}}
     - name: radio_play
       description: "Play a station the person asked for, by its id or its name from radio_stations. A station that gives no sound is warned about and not swapped for another."
@@ -34,6 +36,18 @@ module:
       description: "Stop the radio."
       input_schema: {type: object, properties: {}}
   routes: [/ui/state, /ui/stations, /ui/play, /ui/next, /ui/stop]
+  limits: {memory_pages: 1024, call_ms: 5000}   # its plugin host's bounds (nina-plugin-host -pages, -deadline)
+view:
+  title: Internet radio
+  library: libweb-radio-view.so
+  qml: WebRadio.View
+  icon: radio
+  order: 30
+  launcher: true
+  presentations:
+    - {id: full, kind: full}
+    - {id: card, kind: card, region: media}
+  ui: [/ui/stations, /ui/play, /ui/next, /ui/stop]
 system:
   services:
-    - {name: mpd, provided_by: image, audio: {role: Music}}
+    - {name: mpd, provided_by: image, audio: {role: Music}}   # a request: the image's table assigns the role
