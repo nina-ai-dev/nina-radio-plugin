@@ -25,6 +25,11 @@ import (
 
 var wasm []byte
 
+// shipped: the module under test is the build the car ships (TinyGo, ivx-controller's decision of 2026-12-22): it
+// runs under its manifest's memory limit, and that limit must leave half again of what it settles at. The Go build
+// stays as the comparison: the same tests, without the car's limit.
+var shipped = os.Getenv("RADIO_SHIPPED") != ""
+
 func TestMain(m *testing.M) {
 	if prebuilt := os.Getenv("RADIO_WASM"); prebuilt != "" { // a module built elsewhere (CI's TinyGo build): the same tests on it
 		var err error
@@ -159,8 +164,11 @@ func load(t *testing.T, services map[string]string, audio ...wasmplug.Audio) *ra
 			r.mu.Unlock()
 			return nil
 		}}
-	if len(audio) > 0 { // the car's: its own plugin host, interpreted, under its manifest's memory limit
-		cfg.Audio, cfg.Interpret, cfg.MemoryPages = audio[0], true, manifestPages(t)
+	if len(audio) > 0 { // the car's: its own plugin host, interpreted; the shipped build under its manifest's limit
+		cfg.Audio, cfg.Interpret = audio[0], true
+		if shipped {
+			cfg.MemoryPages = manifestPages(t)
+		}
 	}
 	p, err := wasmplug.Load(context.Background(), wasm, cfg)
 	if err != nil {
@@ -382,9 +390,10 @@ func manifestPages(t *testing.T) uint32 {
 
 // What memory the module needs, as its plugin host runs it in the car (interpreted): browsing (its tools and its
 // view's reads, 200 times each), every station played, then a day of play in ticks with a pause and a resume every
-// minute. Its memory only grows (wasm), and Go's heap takes about 11 hours of this to settle (on 9f1e5a8: 121 pages
-// from hour 11 to hour 48). So: the second half of the day must take no page more than the first, and the manifest's
-// module.limits.memory_pages must leave at least half again of what it settled at. Pages are logged per phase.
+// minute. Its memory only grows (wasm); the Go build's heap takes about 11 hours of this to settle (on 9f1e5a8: 121
+// pages from hour 11 to hour 48), TinyGo's stays at 6. So: the second half of the day must take no page more than the
+// first, and for the shipped build the manifest's module.limits.memory_pages must leave at least half again of what
+// it settled at. Pages are logged per phase.
 func TestWhatMemoryItNeeds(t *testing.T) {
 	f := &mpd{flowing: true}
 	a := &carAudio{}
@@ -434,7 +443,7 @@ func TestWhatMemoryItNeeds(t *testing.T) {
 	if day > settled {
 		t.Fatalf("it grew while it only played: %d pages after 12 h, %d after 24 h", settled, day)
 	}
-	if limit := manifestPages(t); limit < day*3/2 {
+	if limit := manifestPages(t); shipped && limit < day*3/2 {
 		t.Fatalf("memory_pages %d leaves less than half again of the %d it settled at", limit, day)
 	}
 }

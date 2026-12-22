@@ -36,9 +36,10 @@ module:
       description: "Stop the radio."
       input_schema: {type: object, properties: {}}
   routes: [/ui/state, /ui/stations, /ui/play, /ui/next, /ui/stop]
-  # its plugin host's bounds (nina-plugin-host -pages, -deadline). 192 pages (12 MiB): it settles at 121 (7.6 MiB)
-  # over a day of play and browsing, interpreted (moduletest TestWhatMemoryItNeeds), and keeps half again of that
-  limits: {memory_pages: 192, call_ms: 5000}
+  # its plugin host's bounds (nina-plugin-host -pages, -deadline), for the TinyGo build the car ships: 32 pages (2 MiB).
+  # It settles at 6 pages over a day in moduletest and reached 12 in the emulator; half again of that and more.
+  # (The Go build, the comparison, settles at 121: it is not shipped.)
+  limits: {memory_pages: 32, call_ms: 5000}
 view:
   title: Internet radio
   library: libweb-radio-view.so

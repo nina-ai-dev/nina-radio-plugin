@@ -19,7 +19,7 @@ jobs:
           GOOS=wasip1 GOARCH=wasm go vet ./cmd/nina-radio
           GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -o nina-radio-go.wasm ./cmd/nina-radio
           ls -l nina-radio-go.wasm
-      - name: the module in Nina's runtime (moduletest, a fake mpd on its service)
+      - name: the Go build in Nina's runtime, the comparison (moduletest, a fake mpd on its service)
         working-directory: moduletest
         run: go test ./...
       - name: tinygo
@@ -30,9 +30,9 @@ jobs:
           "$RUNNER_TEMP/tinygo/bin/tinygo" build -target=wasip1 -buildmode=c-shared -no-debug -opt=z -o nina-radio.wasm ./cmd/nina-radio
           ls -l nina-radio.wasm
           sha256sum nina-radio.wasm nina-radio-go.wasm
-      - name: the TinyGo module in Nina's runtime (every module test on it, the day's memory included)
+      - name: the TinyGo module, the one the car ships, in Nina's runtime (every module test, under its manifest's limit)
         working-directory: moduletest
-        run: RADIO_WASM="$GITHUB_WORKSPACE/nina-radio.wasm" go test -count=1 -v ./... 2>&1 | grep -E '^(---|ok|FAIL|PASS)|pages \(|paused to|module_test'; test "${PIPESTATUS[0]}" -eq 0
+        run: RADIO_SHIPPED=1 RADIO_WASM="$GITHUB_WORKSPACE/nina-radio.wasm" go test -count=1 -v ./... 2>&1 | grep -E '^(---|ok|FAIL|PASS)|pages \(|paused to|module_test'; test "${PIPESTATUS[0]}" -eq 0
       - name: the TinyGo module, kept with the run (its sha256 is in the step above)
         uses: actions/upload-artifact@v4
         with: {name: nina-radio-tinygo-wasm, path: nina-radio.wasm, if-no-files-found: error, retention-days: 14}
