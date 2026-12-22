@@ -26,6 +26,14 @@ import (
 var wasm []byte
 
 func TestMain(m *testing.M) {
+	if prebuilt := os.Getenv("RADIO_WASM"); prebuilt != "" { // a module built elsewhere (CI's TinyGo build): the same tests on it
+		var err error
+		if wasm, err = os.ReadFile(prebuilt); err != nil {
+			os.Stderr.WriteString(err.Error() + "\n")
+			os.Exit(2)
+		}
+		os.Exit(m.Run())
+	}
 	dir, _ := os.MkdirTemp("", "nina-radio")
 	out := filepath.Join(dir, "nina-radio.wasm")
 	cmd := exec.Command("go", "build", "-buildmode=c-shared", "-o", out, "./cmd/nina-radio")

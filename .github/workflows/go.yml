@@ -29,3 +29,10 @@ jobs:
           mkdir -p "$RUNNER_TEMP/tinygo" && tar -xzf tinygo.tgz -C "$RUNNER_TEMP/tinygo" --strip-components=1 && rm tinygo.tgz
           "$RUNNER_TEMP/tinygo/bin/tinygo" build -target=wasip1 -buildmode=c-shared -no-debug -opt=z -o nina-radio.wasm ./cmd/nina-radio
           ls -l nina-radio.wasm
+          sha256sum nina-radio.wasm nina-radio-go.wasm
+      - name: the TinyGo module in Nina's runtime (every module test on it, the day's memory included)
+        working-directory: moduletest
+        run: RADIO_WASM="$GITHUB_WORKSPACE/nina-radio.wasm" go test -count=1 -v ./... 2>&1 | grep -E '^(---|ok|FAIL|PASS)|pages \(|paused to|module_test'; test "${PIPESTATUS[0]}" -eq 0
+      - name: the TinyGo module, kept with the run (its sha256 is in the step above)
+        uses: actions/upload-artifact@v4
+        with: {name: nina-radio-tinygo-wasm, path: nina-radio.wasm, if-no-files-found: error, retention-days: 14}
