@@ -100,6 +100,8 @@ github.com/nina-ai-dev/nina-live v0.8.1-0.20261222164424-1a4f378cdc1d h1:oRAha6j
 github.com/nina-ai-dev/nina-live v0.8.1-0.20261222164424-1a4f378cdc1d/go.mod h1:bHEJwbH6o2b8b4XS0aCzSGRwK0MBRy3MgJHgYKCsiDo=
 github.com/nina-ai-dev/nina-live v0.8.1-0.20261222191412-2f6a7f7f2ab7 h1:KRj+HVn2uPIO6cH+oouacKy9pzHegn5MIT3r6lz1dFU=
 github.com/nina-ai-dev/nina-live v0.8.1-0.20261222191412-2f6a7f7f2ab7/go.mod h1:bHEJwbH6o2b8b4XS0aCzSGRwK0MBRy3MgJHgYKCsiDo=
+github.com/nina-ai-dev/nina-live v0.8.1-0.20261222203548-ce19bcb786dc h1:FKI2XpVno7y02uEBl4CKq0vhTwI+z+79z/rM4oDIFHQ=
+github.com/nina-ai-dev/nina-live v0.8.1-0.20261222203548-ce19bcb786dc/go.mod h1:bHEJwbH6o2b8b4XS0aCzSGRwK0MBRy3MgJHgYKCsiDo=
 github.com/pkg/errors v0.9.1 h1:FEBLx1zS214owpjy7qsBeixbURkuhQAwrK5UwLGTwt4=
 github.com/pkg/errors v0.9.1/go.mod h1:bwawxfHBFNV+L2hUp1rHADufV3IMtnDRdf1r5NINEl0=
 github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=

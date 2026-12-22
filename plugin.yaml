@@ -36,7 +36,9 @@ module:
       description: "Stop the radio."
       input_schema: {type: object, properties: {}}
   routes: [/ui/state, /ui/stations, /ui/play, /ui/next, /ui/stop]
-  limits: {memory_pages: 1024, call_ms: 5000}   # its plugin host's bounds (nina-plugin-host -pages, -deadline)
+  # its plugin host's bounds (nina-plugin-host -pages, -deadline). 192 pages (12 MiB): it settles at 121 (7.6 MiB)
+  # over a day of play and browsing, interpreted (moduletest TestWhatMemoryItNeeds), and keeps half again of that
+  limits: {memory_pages: 192, call_ms: 5000}
 view:
   title: Internet radio
   library: libweb-radio-view.so

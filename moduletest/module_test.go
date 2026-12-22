@@ -8,10 +8,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -45,6 +48,10 @@ type mpd struct {
 	state string
 	heard []string
 	conns int
+	// flowing: its elapsed time goes on a second at each status read (a stream that keeps playing for as long as
+	// a test ticks); otherwise it stays at 1.0
+	flowing bool
+	elapsed float64
 }
 
 func (f *mpd) serve(t *testing.T) string {
@@ -116,6 +123,10 @@ func (f *mpd) status() string {
 	case strings.Contains(f.url, "dead"):
 		return "state: stop\nerror: Failed to decode " + f.url + "\n"
 	}
+	if f.flowing {
+		f.elapsed++
+		return fmt.Sprintf("state: play\nbitrate: 128\nelapsed: %.1f\n", f.elapsed)
+	}
 	return "state: play\nbitrate: 128\nelapsed: 1.0\n"
 }
 
@@ -140,8 +151,8 @@ func load(t *testing.T, services map[string]string, audio ...wasmplug.Audio) *ra
 			r.mu.Unlock()
 			return nil
 		}}
-	if len(audio) > 0 { // the car's: its own plugin host, interpreted
-		cfg.Audio, cfg.Interpret = audio[0], true
+	if len(audio) > 0 { // the car's: its own plugin host, interpreted, under its manifest's memory limit
+		cfg.Audio, cfg.Interpret, cfg.MemoryPages = audio[0], true, manifestPages(t)
 	}
 	p, err := wasmplug.Load(context.Background(), wasm, cfg)
 	if err != nil {
@@ -343,5 +354,79 @@ func TestTheModuleTakesItsTurnInTheCar(t *testing.T) {
 	}
 	if !strings.HasSuffix(ops, "intent stopped|release") {
 		t.Fatalf("the stop told %s", ops)
+	}
+}
+
+// manifestPages: its manifest's module.limits.memory_pages, the limit its plugin host gives it.
+func manifestPages(t *testing.T) uint32 {
+	t.Helper()
+	b, err := os.ReadFile("../plugin.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`memory_pages: *(\d+)`).FindSubmatch(b)
+	if m == nil {
+		t.Fatal("plugin.yaml names no module.limits.memory_pages")
+	}
+	n, _ := strconv.Atoi(string(m[1]))
+	return uint32(n)
+}
+
+// What memory the module needs, as its plugin host runs it in the car (interpreted): browsing (its tools and its
+// view's reads, 200 times each), every station played, then a day of play in ticks with a pause and a resume every
+// minute. Its memory only grows (wasm), and Go's heap takes about 11 hours of this to settle (on 9f1e5a8: 121 pages
+// from hour 11 to hour 48). So: the second half of the day must take no page more than the first, and the manifest's
+// module.limits.memory_pages must leave at least half again of what it settled at. Pages are logged per phase.
+func TestWhatMemoryItNeeds(t *testing.T) {
+	f := &mpd{flowing: true}
+	a := &carAudio{}
+	r := load(t, map[string]string{"mpd": f.serve(t)}, a)
+	ctx := context.Background()
+	var phases []string
+	note := func(what string) uint32 {
+		n := r.p.Pages()
+		phases = append(phases, fmt.Sprintf("%s %d", what, n))
+		return n
+	}
+	note("loaded")
+	for i := 0; i < 200; i++ {
+		r.tool(t, "radio_stations", `{}`)
+		r.tool(t, "radio_now", `{}`)
+		r.state(t)
+	}
+	note("browsed")
+	list, _ := r.tool(t, "radio_stations", `{}`)
+	for _, s := range list["stations"].([]any) {
+		id := s.(map[string]any)["id"].(string)
+		if _, err := r.tool(t, "radio_play", `{"station": "`+id+`"}`); err != nil {
+			t.Fatal(err)
+		}
+		r.p.AudioEvent(ctx, []byte(`{"event":"granted"}`))
+		r.ticks(t, 3)
+	}
+	note("every station")
+	hours := func(n int) {
+		for m := 0; m < 60*n; m++ {
+			r.ticks(t, 59)
+			r.p.AudioEvent(ctx, []byte(`{"event":"paused"}`))
+			r.p.AudioEvent(ctx, []byte(`{"event":"resumed","resume":true}`))
+			r.ticks(t, 1)
+		}
+	}
+	hours(1)
+	note("1 h")
+	hours(11)
+	settled := note("12 h")
+	hours(12)
+	day := note("24 h")
+	if s := r.state(t); s["state"] != "playing" {
+		t.Fatalf("after a day: %v", s)
+	}
+	t.Logf("pages (64 KiB): %s", strings.Join(phases, ", "))
+	if day > settled {
+		t.Fatalf("it grew while it only played: %d pages after 12 h, %d after 24 h", settled, day)
+	}
+	if limit := manifestPages(t); limit < day*3/2 {
+		t.Fatalf("memory_pages %d leaves less than half again of the %d it settled at", limit, day)
 	}
 }
