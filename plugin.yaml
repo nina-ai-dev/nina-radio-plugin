@@ -6,12 +6,13 @@
 #
 # In the car's form (ivx-docs IVX-HMI §19, 2026-12-22): its view is ivx-plugin's (ivx-hmi plugins/web-radio,
 # WebRadio.View, libweb-radio-view.so); its routes as the view calls them; /ui/state and /ui/events are Core's, not
-# listed under view.ui. targets lists only what has been run on each target: none yet (s-5a657c06 ruling).
+# listed under view.ui. targets lists only what has been run on each target: ivx since 0.2.1 (it played from the System
+# UI's screen in a guest of the car's image, s-231e13df step 5; ivx-controller's ruling on s-95a9fc30).
 name: web-radio
 kind: full
 category: skills/media
-targets: []
-version: 0.2.0
+targets: [ivx]
+version: 0.2.1
 needs: [ivx-view/1, audio-focus/1]
 line: "an internet radio: a fixed list of stations played on the device's music player, a station that gives no sound told apart from a player that is not there"
 module:
