@@ -377,3 +377,25 @@ func TestItsJSONIsValid(t *testing.T) {
 		t.Fatalf("%s: %v", p.stationsJSON(), err)
 	}
 }
+
+// quote is the one place a string becomes an mpd command: quotes and backslashes escaped, and a control character
+// refused, since in a line protocol a newline is a second command. CONTROL: a stream with a newline sends nothing.
+func TestQuoteEscapesAndRefusesControlCharacters(t *testing.T) {
+	for in, want := range map[string]string{`http://x/a`: `"http://x/a"`, `a"b`: `"a\"b"`, `a\b`: `"a\\b"`,
+		`\"`: `"\\\""`, "ünï": `"ünï"`} {
+		if got, err := quote(in); err != nil || got != want {
+			t.Fatalf("quote(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"a\nstop", "a\rb", "a\tb", "a\x00b", "a\x7fb"} {
+		if got, err := quote(in); err == nil {
+			t.Fatalf("quote(%q) = %q: not refused", in, got)
+		}
+	}
+	f := &fakeMPD{}
+	p := radio(t, f)
+	p.stations = []Station{{ID: "evil", Name: "Evil", URL: "http://x/plays\nclear"}}
+	if err := p.Play("evil"); err == nil || len(f.heard) != 0 {
+		t.Fatalf("a stream with a newline: %v, mpd heard %q", err, f.heard)
+	}
+}

@@ -107,8 +107,13 @@ func (m *mpd) once(cmds []string) ([]string, error, bool) {
 }
 
 // quote is an MPD argument: in double quotes, its quotes and backslashes escaped.
-func quote(s string) string {
-	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s) + `"`
+func quote(s string) (string, error) {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f { // a newline is a second command in a line protocol: nothing is sent
+			return "", errors.New("a control character in an mpd argument")
+		}
+	}
+	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s) + `"`, nil
 }
 
 // status is what the radio reads of mpd's status.
@@ -151,10 +156,13 @@ func (m *mpd) status() (status, error) {
 
 // start queues the station's stream alone and plays it; whether it is heard is the tick's to watch.
 func (m *mpd) start(url string) error {
-	if strings.ContainsAny(url, "\n\r") {
-		return errors.New("not a stream")
+	arg, err := quote(url)
+	if err != nil {
+		return err
 	}
-	_, err := m.exchange("clearerror", "clear", "add "+quote(url), "play 0")
+	// clear empties the player's whole queue: one plugin per playing service (ivx-controller's ruling on
+	// s-5a657c06), so the queue is the radio's alone. A second plugin that wants mpd needs a service of its own.
+	_, err = m.exchange("clearerror", "clear", "add "+arg, "play 0")
 	return err
 }
 
