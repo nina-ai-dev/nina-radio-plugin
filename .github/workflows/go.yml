@@ -1,0 +1,31 @@
+name: go
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: test
+        run: CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go test ./...
+      - name: no frameworks in the module (ABI.md)
+        run: |
+          bad=$(GOOS=wasip1 GOARCH=wasm go list -deps ./cmd/nina-radio | grep -xE 'fmt|reflect|os|encoding/json|net/http|net/url' || true)
+          [ -z "$bad" ] || { echo "the module links $bad"; exit 1; }
+      - name: go
+        run: |
+          GOOS=wasip1 GOARCH=wasm go vet ./cmd/nina-radio
+          GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -o nina-radio-go.wasm ./cmd/nina-radio
+          ls -l nina-radio-go.wasm
+      - name: the module in Nina's runtime (moduletest, a fake mpd on its service)
+        working-directory: moduletest
+        run: go test ./...
+      - name: tinygo
+        run: | # TinyGo 0.45.0 (its release on GitHub, checked against its digest), as her other plugins build it
+          curl -fsSL -o tinygo.tgz https://github.com/tinygo-org/tinygo/releases/download/v0.45.0/tinygo0.45.0.linux-amd64.tar.gz
+          echo "a8557e525b8b125b02ca52b6ece5ec3bd9bda8e6d9a04321a3b3a9c5c82bc8a8  tinygo.tgz" | sha256sum -c
+          mkdir -p "$RUNNER_TEMP/tinygo" && tar -xzf tinygo.tgz -C "$RUNNER_TEMP/tinygo" --strip-components=1 && rm tinygo.tgz
+          "$RUNNER_TEMP/tinygo/bin/tinygo" build -target=wasip1 -buildmode=c-shared -no-debug -opt=z -o nina-radio.wasm ./cmd/nina-radio
+          ls -l nina-radio.wasm

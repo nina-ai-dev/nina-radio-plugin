@@ -1,0 +1,379 @@
+package plugin
+
+import (
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+)
+
+// fakeMPD answers mpd's protocol as the module's socket would carry it: an open event, the greeting, a command list's
+// lines and OK. A station's behaviour is by its URL's last word: plays, dead (an error once played), silent (plays
+// with no bitrate), stops (stops at once), quiet (plays, then no bitrate after two readings).
+type fakeMPD struct {
+	down     bool // nothing listening: the socket closes at once
+	refuse   bool // the service is not placed here: sock_open refused
+	url      string
+	state    string
+	statuses int
+	queue    []event
+	list     []string
+	inList   bool
+	heard    []string
+	opened   int
+	now      time.Time
+	told     []State
+}
+
+type event struct {
+	kind int
+	data string
+}
+
+func (f *fakeMPD) SockOpen(spec string) (uint32, error) {
+	if spec != "service://mpd\n\nFrame: line\nPull: yes\n" {
+		return 0, errors.New("unexpected spec " + spec)
+	}
+	if f.refuse {
+		return 0, errors.New("sock_open: no service mpd here")
+	}
+	f.opened++
+	if f.down {
+		f.queue = []event{{KindClosed, "not reached"}}
+	} else {
+		f.queue = []event{{KindOpen, ""}, {KindFrame, "OK MPD 0.23.5"}}
+	}
+	return uint32(f.opened), nil
+}
+
+func (f *fakeMPD) SockSend(id uint32, line string) error {
+	switch line {
+	case "command_list_begin":
+		f.inList, f.list = true, nil
+	case "command_list_end":
+		f.inList = false
+		f.run()
+	default:
+		f.list = append(f.list, line)
+	}
+	return nil
+}
+
+func (f *fakeMPD) run() {
+	var out []event
+	for _, c := range f.list {
+		f.heard = append(f.heard, c)
+		switch {
+		case c == "clearerror", c == "clear", c == "play 0":
+			if c == "play 0" {
+				f.state, f.statuses = "play", 0
+			}
+		case strings.HasPrefix(c, "add "):
+			f.url = strings.Trim(c[4:], `"`)
+		case c == "stop":
+			f.state = "stop"
+		case c == "status":
+			f.statuses++
+			out = append(out, f.status()...)
+		default:
+			f.queue = append(f.queue, event{KindFrame, `ACK [5@0] {} unknown command`})
+			return
+		}
+	}
+	f.queue = append(append(f.queue, out...), event{KindFrame, "OK"})
+}
+
+func (f *fakeMPD) status() []event {
+	kind := f.url[strings.LastIndex(f.url, "/")+1:]
+	line := func(s string) event { return event{KindFrame, s} }
+	if f.state != "play" {
+		return []event{line("state: " + f.state)}
+	}
+	switch kind {
+	case "dead":
+		return []event{line("state: stop"), line("error: Failed to decode http://x/dead")}
+	case "silent":
+		return []event{line("state: play"), line("bitrate: 0")}
+	case "stops":
+		return []event{line("state: stop")}
+	case "quiet":
+		if f.statuses > 2 {
+			return []event{line("state: play"), line("bitrate: 0"), line("elapsed: 5.0")}
+		}
+	}
+	return []event{line("state: play"), line("bitrate: 128"), line("elapsed: " + string(rune('0'+f.statuses)) + ".0")}
+}
+
+func (f *fakeMPD) SockRecv(id uint32, wait uint32) (int, string, error) {
+	if len(f.queue) == 0 {
+		return 0, "", errors.New("timeout")
+	}
+	e := f.queue[0]
+	f.queue = f.queue[1:]
+	return e.kind, e.data, nil
+}
+
+func (f *fakeMPD) SockClose(id uint32) {}
+
+func (f *fakeMPD) Tell(action string, arg []byte) error {
+	var e struct {
+		Kind string
+		Data struct {
+			Revision int
+			State    string
+		}
+	}
+	if err := json.Unmarshal(arg, &e); err != nil || e.Kind != "radio_state" {
+		return errors.New("not a radio_state event: " + string(arg))
+	}
+	f.told = append(f.told, State{Revision: e.Data.Revision, State: e.Data.State})
+	return nil
+}
+
+// JSON is Nina's json facility, for one level: a string member unquoted, anything else as its JSON.
+func (f *fakeMPD) JSON(doc []byte, path string, out []byte) (int, error) {
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(doc, &m); err != nil {
+		return 0, err
+	}
+	v, ok := m[path]
+	if !ok {
+		return 0, errors.New("missing")
+	}
+	var s string
+	if json.Unmarshal(v, &s) == nil {
+		return copy(out, s), nil
+	}
+	return copy(out, v), nil
+}
+
+func (f *fakeMPD) Log(string)     {}
+func (f *fakeMPD) Now() time.Time { return f.now }
+
+// a radio whose list is these stations (name → url kind).
+func radio(t *testing.T, f *fakeMPD, kinds ...string) *Plugin {
+	t.Helper()
+	f.now = time.Unix(1_800_000_000, 0)
+	p := &Plugin{H: f}
+	if err := p.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if len(kinds) > 0 {
+		p.stations = nil
+		for i, k := range kinds {
+			id := string(rune('a' + i))
+			p.stations = append(p.stations, Station{ID: id, Name: "Station " + strings.ToUpper(id), URL: "http://x/" + k})
+		}
+	}
+	return p
+}
+
+// ticks advances its clock a second at a time, n times.
+func ticks(p *Plugin, f *fakeMPD, n int) {
+	for i := 0; i < n; i++ {
+		f.now = f.now.Add(time.Second)
+		p.Tick(f.now)
+	}
+}
+
+// A station played is heard only when the player decodes it: starting, then playing; stopped, nothing plays. Its
+// state carries a revision that grows and its start's id. CONTROL: no station by that name is an error and nothing plays.
+func TestAStationPlaysWhenItIsHeard(t *testing.T) {
+	f := &fakeMPD{}
+	p := radio(t, f, "plays", "plays")
+	if err := p.Play("Station A"); err != nil {
+		t.Fatal(err)
+	}
+	if s := p.Snapshot(); s.State != "starting" || s.Station != "a" || s.Asked != "playing" {
+		t.Fatalf("after play: %+v", s)
+	}
+	ticks(p, f, 1)
+	s := p.Snapshot()
+	if s.State != "playing" || s.Warning != "" || s.Start == "" {
+		t.Fatalf("after a tick: %+v", s)
+	}
+	want := []string{"clearerror", "clear", `add "http://x/plays"`, "play 0", "status"}
+	if strings.Join(f.heard, "|") != strings.Join(want, "|") {
+		t.Fatalf("mpd heard %q", f.heard)
+	}
+	rev := s.Revision
+	p.Stop()
+	if s := p.Snapshot(); s.State != "stopped" || s.Asked != "stopped" || s.Revision <= rev || f.state != "stop" {
+		t.Fatalf("after stop: %+v (mpd %s)", s, f.state)
+	}
+	if len(f.told) != p.Snapshot().Revision || f.told[len(f.told)-1].State != "stopped" {
+		t.Fatalf("%d events told for revision %d", len(f.told), p.Snapshot().Revision)
+	}
+	if err := p.Play("Nonexistent FM"); err == nil || f.state != "stop" {
+		t.Fatalf("an unknown station: %v, mpd %s", err, f.state)
+	}
+}
+
+// The person's own pick that gives no sound is warned and set aside, not swapped for another (the user, 2026-12-06),
+// for each way a station fails: dead, silent past its settle, stopped at once. The warning is plain: no address, no
+// decoder's message. CONTROL: the station after it, which plays, was not started.
+func TestThePersonsSilentPickIsWarnedNotSwapped(t *testing.T) {
+	for kind, why := range map[string]string{"dead": "did not play", "silent": "gave no sound in 8 seconds",
+		"stops": "stopped at once"} {
+		f := &fakeMPD{}
+		p := radio(t, f, kind, "plays")
+		p.Play("a")
+		ticks(p, f, 9)
+		s := p.Snapshot()
+		if s.State != "stopped" || s.Asked != "stopped" || !strings.Contains(s.Warning, why) ||
+			!strings.HasPrefix(s.Warning, "Station A: ") {
+			t.Fatalf("%s: %+v", kind, s)
+		}
+		if strings.Contains(s.Warning, "http") || strings.Contains(s.Warning, "decode") {
+			t.Fatalf("%s: the warning is not plain: %q", kind, s.Warning)
+		}
+		if strings.Contains(strings.Join(f.heard, "|"), "x/plays") {
+			t.Fatalf("%s: another station was started: %q", kind, f.heard)
+		}
+		if !strings.Contains(string(p.stationsJSON()), `"id":"a","name":"Station A","aside":true`) {
+			t.Fatalf("%s: not set aside: %s", kind, p.stationsJSON())
+		}
+	}
+}
+
+// "Next" gives way silently past a station that will not play, and never brings back the one it left (dead_test).
+// CONTROL: with nothing playing, next is an error and nothing plays.
+func TestNextGivesWayPastADeadStationAndNeverBack(t *testing.T) {
+	f := &fakeMPD{}
+	p := radio(t, f, "plays", "dead", "plays")
+	if err := p.Next(); err == nil {
+		t.Fatal("next with nothing playing")
+	}
+	p.Play("a")
+	ticks(p, f, 1)
+	if err := p.Next(); err != nil {
+		t.Fatal(err)
+	}
+	ticks(p, f, 2)
+	s := p.Snapshot()
+	if s.State != "playing" || s.Station != "c" || s.Warning != "" {
+		t.Fatalf("next past the dead one: %+v", s)
+	}
+	// from c, next skips b (set aside) and reaches a: a is not the station just left
+	p.Next()
+	ticks(p, f, 1)
+	if s := p.Snapshot(); s.State != "playing" || s.Station != "a" {
+		t.Fatalf("next from c: %+v", s)
+	}
+	// a list of the one playing and a dead one: next tries the dead one, which gives way to nothing, since the one
+	// just left is never brought back; she says so
+	f2 := &fakeMPD{}
+	p2 := radio(t, f2, "plays", "dead")
+	p2.Play("a")
+	ticks(p2, f2, 1)
+	p2.Next()
+	ticks(p2, f2, 2)
+	if s := p2.Snapshot(); s.State != "stopped" || !strings.Contains(s.Warning, "No other station") ||
+		strings.Count(strings.Join(f2.heard, "|"), "x/plays") != 1 {
+		t.Fatalf("next back to the one left: %+v %q", s, f2.heard)
+	}
+}
+
+// A player that is not there sets no station aside and the warning names the player (radio_test); one not placed
+// here says so. CONTROL: once it is back, the same station plays.
+func TestAPlayerThatIsNotThereSetsNoStationAside(t *testing.T) {
+	f := &fakeMPD{down: true}
+	p := radio(t, f, "plays")
+	err := p.Play("a")
+	if err == nil || !strings.Contains(p.Snapshot().Warning, "The player is not reachable") {
+		t.Fatalf("down: %v %+v", err, p.Snapshot())
+	}
+	if strings.Contains(string(p.stationsJSON()), "aside") {
+		t.Fatalf("a station was set aside for the player's fault: %s", p.stationsJSON())
+	}
+	f2 := &fakeMPD{refuse: true}
+	p2 := radio(t, f2, "plays")
+	if p2.Play("a"); !strings.Contains(p2.Snapshot().Warning, "not set up here") {
+		t.Fatalf("not placed: %+v", p2.Snapshot())
+	}
+	f.down = false
+	if err := p.Play("a"); err != nil {
+		t.Fatal(err)
+	}
+	ticks(p, f, 1)
+	if p.Snapshot().State != "playing" {
+		t.Fatalf("back: %+v", p.Snapshot())
+	}
+}
+
+// A station that goes quiet while playing: the watch's second reading without sound is a station gone quiet, the
+// person's pick warned (radio_test). CONTROL: one reading without sound is not yet.
+func TestTheWatchHearsAStationGoQuiet(t *testing.T) {
+	f := &fakeMPD{}
+	p := radio(t, f, "quiet")
+	p.Play("a")
+	ticks(p, f, 1+4) // playing; one watch: sound
+	if p.Snapshot().State != "playing" {
+		t.Fatalf("%+v", p.Snapshot())
+	}
+	ticks(p, f, 4) // a reading without sound
+	if p.Snapshot().State != "playing" {
+		t.Fatalf("one quiet reading stopped it: %+v", p.Snapshot())
+	}
+	ticks(p, f, 4)
+	if s := p.Snapshot(); s.State != "stopped" || !strings.Contains(s.Warning, "went quiet") {
+		t.Fatalf("two quiet readings: %+v", s)
+	}
+}
+
+// A station's name without its generic words names it ("Play Radio Swiss Jazz" heard as "Swiss Jazz").
+// CONTROL: a genre's word is no station's name.
+func TestAStationsNameWithoutItsGenericWordsNamesIt(t *testing.T) {
+	list := Stations
+	for _, words := range []string{"Swiss Jazz", "the radio swiss jazz", "Radio Swiss Jazz!", "swiss-jazz"} {
+		if s, ok := byName(list, words); !ok && words != "swiss-jazz" || ok && s.ID != "swiss-jazz" {
+			t.Fatalf("%q: %v %v", words, s, ok)
+		}
+	}
+	if _, ok := byName(list, "jazz"); ok {
+		t.Fatal("a genre named a station")
+	}
+}
+
+// Its tools and routes answer with the state (its revision), the list never carries an address, and a refusal is in
+// words. CONTROL: an unknown route is 404, a play with no station 400.
+func TestToolsAndRoutesCarryTheRevision(t *testing.T) {
+	f := &fakeMPD{}
+	p := radio(t, f)
+	out, err := p.Tool("radio_stations", nil)
+	if err != nil || strings.Contains(out, "http") || !strings.Contains(out, `"revision":0`) {
+		t.Fatalf("stations: %s %v", out, err)
+	}
+	out, err = p.Tool("radio_play", []byte(`{"station": "Swiss Jazz"}`))
+	if err != nil || !strings.Contains(out, `"station":"swiss-jazz"`) || !strings.Contains(out, `"revision":1`) {
+		t.Fatalf("play: %s %v", out, err)
+	}
+	if code, b := p.UI("GET", "/ui/state", nil); code != 200 || !strings.Contains(string(b), `"state":"starting"`) {
+		t.Fatalf("state: %d %s", code, b)
+	}
+	if code, _ := p.UI("GET", "/ui/nothing", nil); code != 404 {
+		t.Fatalf("unknown route: %d", code)
+	}
+	if code, _ := p.UI("POST", "/ui/play", []byte(`{}`)); code != 400 {
+		t.Fatalf("play with no station: %d", code)
+	}
+	if code, b := p.UI("POST", "/ui/stop", nil); code != 200 || !strings.Contains(string(b), `"state":"stopped"`) {
+		t.Fatalf("stop: %d %s", code, b)
+	}
+}
+
+// Its JSON is valid and escaped, whatever a name carries (its own writer: no encoding/json in the module).
+func TestItsJSONIsValid(t *testing.T) {
+	st := State{Revision: 3, Start: "x", State: "stopped", Asked: "stopped", Warning: "a \"quote\", a \\ and\na line\x01"}
+	var back map[string]any
+	if err := json.Unmarshal(st.JSON(), &back); err != nil || back["warning"] != st.Warning || back["revision"] != 3.0 {
+		t.Fatalf("%s: %v %v", st.JSON(), back, err)
+	}
+	f := &fakeMPD{}
+	p := radio(t, f)
+	var list map[string]any
+	if err := json.Unmarshal(p.stationsJSON(), &list); err != nil || len(list["stations"].([]any)) != len(Stations) {
+		t.Fatalf("%s: %v", p.stationsJSON(), err)
+	}
+}

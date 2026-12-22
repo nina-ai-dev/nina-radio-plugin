@@ -1,0 +1,7 @@
+nina-radio-plugin
+Copyright 2026 ibnHatab. Licensed under the Apache License, Version 2.0 (LICENSE).
+
+Its player's protocol (plugin/mpd.go) and its behaviour (plugin/plugin.go: a station heard only when it is decoded, the
+person's own pick warned and set aside, "next" past a dead station and never back, the player's fault told apart from
+the station's) are ported from nina-core music/ (github.com/nina-ai-dev/nina-core, Apache-2.0, at
+7b03f856442ae483b723ca653fe321ed1eb2c270: mpd.go and its tests mpd_test.go, radio_test.go, dead_test.go).

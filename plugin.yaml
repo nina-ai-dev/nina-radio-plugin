@@ -1,0 +1,39 @@
+# nina-radio-plugin: the internet radio, at home and in the car. A fixed list of stations, one played at a time on a
+# Music Player Daemon the device provides, what is playing told with a revision, a station that gives no sound told
+# apart from a player that is not there. One WASM module on Nina's contract (nina-live wasmplug/ABI.md): in her
+# process at home, in a plugin host of its own in the car (IVX HMI §19; s-5a657c06). Its player is reached by name
+# (service://mpd, Frame: line); the device places it.
+#
+# DRAFT (s-5a657c06 step 2). The manifest keys of §19 (needs, view) and the marketplace entry come in step 4, and
+# targets lists only what has been run on each target: none yet.
+name: radio
+kind: full
+category: skills/media
+targets: []
+version: 0.1.0
+line: "an internet radio: a fixed list of stations played on the device's music player, a station that gives no sound told apart from a player that is not there"
+module:
+  wasm: nina-radio.wasm
+  mcp: true
+  tools:
+    - name: radio_stations
+      read: true
+      description: "The radio's stations: each one's id, name and genre, and which were set aside because they gave no sound."
+      input_schema: {type: object, properties: {}}
+    - name: radio_now
+      read: true
+      description: "What the radio is doing: stopped, starting or playing, the station, what the person last asked, and the last warning in plain words."
+      input_schema: {type: object, properties: {}}
+    - name: radio_play
+      description: "Play a station the person asked for, by its id or its name from radio_stations. A station that gives no sound is warned about and not swapped for another."
+      input_schema: {type: object, properties: {station: {type: string, description: "its id or name"}}, required: [station]}
+    - name: radio_next
+      description: "Another station: the list's next one after the one playing, past stations that gave no sound."
+      input_schema: {type: object, properties: {}}
+    - name: radio_stop
+      description: "Stop the radio."
+      input_schema: {type: object, properties: {}}
+  routes: [/ui/state, /ui/stations, /ui/play, /ui/next, /ui/stop]
+system:
+  services:
+    - {name: mpd, provided_by: image, audio: {role: Music}}
