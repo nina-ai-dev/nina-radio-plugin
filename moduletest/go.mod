@@ -2,7 +2,7 @@ module github.com/nina-ai-dev/nina-radio-plugin/moduletest
 
 go 1.26.0
 
-require github.com/nina-ai-dev/nina-live v0.8.1-0.20261222203548-ce19bcb786dc
+require github.com/nina-ai-dev/nina-live v0.8.1-0.20261222215350-874ef679b628
 
 require (
 	cloud.google.com/go v0.116.0 // indirect

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Wait is how long one answer of mpd is waited for (ms).
@@ -24,11 +25,20 @@ type StationError struct{ Why string }
 
 func (e *StationError) Error() string { return "the station " + e.Why }
 
+// errBusy: mpd has not answered yet. Its command list was sent and stays owed: mpd answers a connection's lists in
+// order, so the next list goes behind it and the late answer is read first. A start or a stop is then under way, not
+// failed; a status is no news.
+var errBusy = &PlayerError{Why: "is still answering"}
+
 // mpd is its connection: one pulled socket, opened when first needed and again after it closed.
 type mpd struct {
 	h    Host
 	id   uint32
 	open bool
+	// owed: the kinds of the command lists sent on this connection whose answer is not read yet, oldest first.
+	owed []string
+	// refused: a start's late answer was an ACK (the station refused); told by the next status.
+	refused bool
 }
 
 const spec = "service://mpd\n\nFrame: line\nPull: yes\n"
@@ -60,23 +70,32 @@ func (m *mpd) drop() {
 	if m.open {
 		m.h.SockClose(m.id)
 	}
-	m.open = false
+	m.open, m.owed = false, nil
 }
 
 // exchange sends the commands as one command list and returns the lines answered before its OK. An ACK is the
 // player's refusal; a closed socket is tried once more on a new one (mpd closes an idle connection).
-func (m *mpd) exchange(cmds ...string) ([]string, error) {
+func (m *mpd) exchange(kind string, cmds ...string) ([]string, error) {
 	for attempt := 0; ; attempt++ {
-		lines, err, retry := m.once(cmds)
+		lines, err, retry := m.once(kind, cmds)
 		if err == nil || !retry || attempt == 1 {
 			return lines, err
 		}
 	}
 }
 
-func (m *mpd) once(cmds []string) ([]string, error, bool) {
+// once sends one command list and reads the answers owed before it, then its own, all within Wait. Its own not come
+// by then, it stays owed (errBusy); the connection is kept, since mpd is working on it (a first https station under
+// load: ivx-plugin, s-231e13df step 5).
+func (m *mpd) once(kind string, cmds []string) ([]string, error, bool) {
 	if err := m.connect(); err != nil {
 		return nil, err, false
+	}
+	if len(m.owed) >= 4 { // mpd has answered nothing for four lists: a new connection, not a longer queue
+		m.drop()
+		if err := m.connect(); err != nil {
+			return nil, err, false
+		}
 	}
 	send := append(append([]string{"command_list_begin"}, cmds...), "command_list_end")
 	for _, c := range send {
@@ -85,22 +104,49 @@ func (m *mpd) once(cmds []string) ([]string, error, bool) {
 			return nil, &PlayerError{Why: "is not reachable"}, true
 		}
 	}
+	m.owed = append(m.owed, kind)
+	deadline := m.h.Now().Add(Wait * time.Millisecond)
+	for {
+		lines, ack, err := m.answer(deadline)
+		if err != nil {
+			return nil, err, err != errBusy && !m.open
+		}
+		done := m.owed[0]
+		m.owed = m.owed[1:]
+		if len(m.owed) > 0 { // an older list's late answer
+			if done == "start" && ack {
+				m.refused = true
+			}
+			continue
+		}
+		if ack {
+			return nil, &PlayerError{Why: "refused it"}, false
+		}
+		return lines, nil, false
+	}
+}
+
+// answer reads one command list's answer, up to its OK or ACK, until the deadline.
+func (m *mpd) answer(deadline time.Time) ([]string, bool, error) {
 	var got []string
 	for {
-		kind, line, err := m.h.SockRecv(m.id, Wait)
+		wait := int(deadline.Sub(m.h.Now()) / time.Millisecond)
+		if wait < 0 {
+			wait = 0
+		}
+		kind, line, err := m.h.SockRecv(m.id, uint32(wait))
 		switch {
 		case err != nil:
-			m.drop()
-			return nil, &PlayerError{Why: "did not answer"}, false
+			return nil, false, errBusy
 		case kind == KindClosed:
-			m.open = false
-			return nil, &PlayerError{Why: "is not reachable"}, true
+			m.open, m.owed = false, nil
+			return nil, false, &PlayerError{Why: "is not reachable"}
 		case kind != KindFrame:
 			continue
 		case strings.HasPrefix(line, "ACK"):
-			return nil, &PlayerError{Why: "refused it"}, false
+			return nil, true, nil
 		case line == "OK":
-			return got, nil, false
+			return got, false, nil
 		}
 		got = append(got, line)
 	}
@@ -129,11 +175,14 @@ func (s status) sounding() bool {
 }
 
 func (m *mpd) status() (status, error) {
-	lines, err := m.exchange("status")
+	lines, err := m.exchange("status", "status")
 	if err != nil {
 		return status{}, err
 	}
 	var st status
+	if m.refused {
+		m.refused, st.failed = false, "refused"
+	}
 	for _, l := range lines {
 		k, v, _ := strings.Cut(l, ": ")
 		switch k {
@@ -162,11 +211,17 @@ func (m *mpd) start(url string) error {
 	}
 	// clear empties the player's whole queue: one plugin per playing service (ivx-controller's ruling on
 	// s-5a657c06), so the queue is the radio's alone. A second plugin that wants mpd needs a service of its own.
-	_, err = m.exchange("clearerror", "clear", "add "+arg, "play 0")
+	_, err = m.exchange("start", "clearerror", "clear", "add "+arg, "play 0")
+	if err == errBusy { // sent: mpd is opening the station; the starting watch sees what comes of it
+		return nil
+	}
 	return err
 }
 
 func (m *mpd) stop() error {
-	_, err := m.exchange("stop")
+	_, err := m.exchange("stop", "stop")
+	if err == errBusy { // sent behind what mpd is still doing: it stops when it gets there
+		return nil
+	}
 	return err
 }

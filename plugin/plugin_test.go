@@ -25,7 +25,14 @@ type fakeMPD struct {
 	now      time.Time
 	told     []State
 	audio    *fakeAudio // nil: her home, no audio service
+	// slowStart: the next start's answer is held back (mpd opening a first https station under load), and every
+	// answer after it too, as mpd answers a connection in order; late() gives them. ackStart: that answer is an ACK.
+	slowStart, ackStart bool
+	held                []event
 }
+
+// late: mpd is done with what held it: the held answers arrive, in order.
+func (f *fakeMPD) late() { f.queue, f.held = append(f.queue, f.held...), nil }
 
 // fakeAudio is the audio facility as the plugin host's client answers it.
 type fakeAudio struct {
@@ -83,6 +90,32 @@ func (f *fakeMPD) SockSend(id uint32, line string) error {
 }
 
 func (f *fakeMPD) run() {
+	start := false
+	for _, c := range f.list {
+		start = start || c == "play 0"
+	}
+	if start && f.slowStart {
+		f.slowStart = false
+		q := f.queue
+		f.queue = nil
+		f.runList()
+		if f.ackStart {
+			f.queue = []event{{KindFrame, "ACK [50@0] {add} refused"}}
+		}
+		f.queue, f.held = q, append(f.held, f.queue...)
+		return
+	}
+	if len(f.held) > 0 {
+		q := f.queue
+		f.queue = nil
+		f.runList()
+		f.queue, f.held = q, append(f.held, f.queue...)
+		return
+	}
+	f.runList()
+}
+
+func (f *fakeMPD) runList() {
 	var out []event
 	for _, c := range f.list {
 		f.heard = append(f.heard, c)
@@ -482,7 +515,8 @@ func TestItWaitsForItsTurnAndIsToldWhy(t *testing.T) {
 	}
 }
 
-// Paused by the audio service, a live station is stopped (state paused, station and the person's wish kept) and
+// Paused by the audio service, a live station is stopped (state paused, station and the person's wish kept, no
+// intent told back) and
 // started again when resumed with resume true; resumed without it, it stays stopped and gives its turn back. A duck
 // changes nothing. Lost: stopped, the service's words as its warning.
 func TestPausedStoppedThenStartedAgain(t *testing.T) {
@@ -505,7 +539,9 @@ func TestPausedStoppedThenStartedAgain(t *testing.T) {
 	ticks(p, f, 1)
 	p.AudioEvent([]byte(`{"event":"paused"}`))
 	p.AudioEvent([]byte(`{"event":"resumed","resume":false}`))
-	if p.st.State != "stopped" || !strings.HasSuffix(f.ops(), "intent paused|intent stopped|release") {
+	// The service's pause is told no intent back: "paused" is the person's own, and a Restored after it says not to
+	// resume (ivx-plugin, ivx-hmi 4755366).
+	if p.st.State != "stopped" || f.ops() != "focus|intent playing|intent playing|intent stopped|release" {
 		t.Fatalf("resumed without resume: %+v %s", p.st, f.ops())
 	}
 	p.Play("a")
@@ -537,5 +573,56 @@ func TestNextKeepsItsTurnASilentPickGivesItBack(t *testing.T) {
 	ticks(q, g, 2)
 	if q.st.State != "stopped" || g.ops() != "focus|intent stopped|release" {
 		t.Fatalf("a silent pick: %+v %s", q.st, g.ops())
+	}
+}
+
+// A start mpd answers late (a first https station under load: ivx-plugin, s-231e13df step 5, "The player did not
+// answer." while mpd played on, muted) is under way, not failed: starting, no warning, the person's wish kept; its
+// late answer and the statuses behind it are read in order, and it plays. A stop sent behind a late start is mpd's
+// next command. A start whose late answer is an ACK is the station's refusal. CONTROL: an mpd that never answers is
+// the player's fault after Settle, and no station is set aside for it.
+func TestALateStartIsUnderWayNotFailed(t *testing.T) {
+	f := &fakeMPD{audio: &fakeAudio{turn: "granted"}, slowStart: true}
+	p := radio(t, f, "ok", "ok")
+	if err := p.Play("a"); err != nil || p.st.State != "starting" || p.st.Warning != "" || p.st.Asked != "playing" {
+		t.Fatalf("a late start: %v %+v", err, p.st)
+	}
+	ticks(p, f, 2)
+	if p.st.State != "starting" {
+		t.Fatalf("while mpd opens it: %+v", p.st)
+	}
+	f.late()
+	ticks(p, f, 1)
+	if p.st.State != "playing" || p.st.Station != "a" {
+		t.Fatalf("after its late answer: %+v", p.st)
+	}
+
+	f = &fakeMPD{audio: &fakeAudio{turn: "granted"}, slowStart: true}
+	p = radio(t, f, "ok", "ok")
+	p.Play("a")
+	if err := p.Stop(); err != nil || p.st.State != "stopped" {
+		t.Fatalf("a stop behind a late start: %v %+v", err, p.st)
+	}
+	f.late()
+	if h := strings.Join(f.heard, " "); !strings.HasSuffix(h, "play 0 stop") || f.state != "stop" {
+		t.Fatalf("mpd heard %s, is %s", h, f.state)
+	}
+
+	f = &fakeMPD{audio: &fakeAudio{turn: "granted"}, slowStart: true, ackStart: true}
+	p = radio(t, f, "ok", "ok")
+	p.Play("a")
+	ticks(p, f, 1)
+	f.late()
+	ticks(p, f, 1)
+	if p.st.State != "stopped" || !p.aside["a"] || !strings.Contains(p.st.Warning, "Station A") {
+		t.Fatalf("a late refusal: %+v aside %v", p.st, p.aside)
+	}
+
+	f = &fakeMPD{audio: &fakeAudio{turn: "granted"}, slowStart: true}
+	p = radio(t, f, "ok", "ok")
+	p.Play("a")
+	ticks(p, f, int(Settle/time.Second)+1)
+	if p.st.State != "stopped" || p.st.Warning != "The player did not answer." || p.aside["a"] {
+		t.Fatalf("an mpd that never answers: %+v aside %v", p.st, p.aside)
 	}
 }

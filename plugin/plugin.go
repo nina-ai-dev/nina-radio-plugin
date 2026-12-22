@@ -293,6 +293,10 @@ func (p *Plugin) Tick(now time.Time) {
 	case "starting":
 		st, err := p.m.status()
 		switch {
+		case err == errBusy && now.Sub(p.since) >= Settle: // mpd never came back: the player's fault, not the station's
+			p.m.stop()
+			p.playerGone(&PlayerError{Why: "did not answer"})
+		case err == errBusy: // still opening the station
 		case err != nil:
 			p.playerGone(err)
 		case st.failed != "":
@@ -312,6 +316,13 @@ func (p *Plugin) Tick(now time.Time) {
 		}
 		p.since = now
 		st, err := p.m.status()
+		if err == errBusy { // no news this round; twice running, the player is gone
+			if p.quiet++; p.quiet >= 2 {
+				p.m.stop()
+				p.playerGone(&PlayerError{Why: "did not answer"})
+			}
+			return
+		}
 		if err != nil {
 			p.playerGone(err)
 			return
@@ -391,8 +402,9 @@ func (p *Plugin) AudioEvent(ev []byte) {
 		p.changed()
 	case "paused":
 		if p.st.State == "starting" || p.st.State == "playing" {
+			// Paused by the service: no intent back, since "paused" is the person's own pause to the service, whose
+			// Restored then says not to resume (ivx-plugin, ivx-hmi 4755366).
 			p.m.stop()
-			p.tellAudio("intent", "paused")
 			p.st.State = "paused"
 			p.changed()
 		}

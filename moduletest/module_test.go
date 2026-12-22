@@ -365,7 +365,8 @@ func TestTheModuleTakesItsTurnInTheCar(t *testing.T) {
 	a.mu.Lock()
 	ops := strings.Join(a.ops, "|")
 	a.mu.Unlock()
-	if !strings.HasPrefix(ops, "focus|intent playing|intent paused|intent source_changed") && !strings.HasPrefix(ops, "focus|intent playing|intent paused|intent playing") {
+	// The service's pause is told no intent back ("paused" is the person's own: ivx-hmi 4755366).
+	if strings.Contains(ops, "intent paused") || !strings.HasPrefix(ops, "focus|intent playing|intent source_changed") && !strings.HasPrefix(ops, "focus|intent playing|intent playing") {
 		t.Fatalf("the service was told %s", ops)
 	}
 	if !strings.HasSuffix(ops, "intent stopped|release") {
