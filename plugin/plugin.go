@@ -51,13 +51,19 @@ type Host interface {
 	JSON(doc []byte, path string, out []byte) (int, error) // Nina's json facility: a value at a path
 	Log(line string)
 	Now() time.Time
+	// Audio is the audio facility (ABI.md audio): focus, release, intent, state. Where there is no audio service (her
+	// home: Nina's own process) it refuses with noService, and the radio plays as it asks.
+	Audio(op, arg string) (string, error)
 }
+
+// noService: the audio facility's refusal where nothing manages the sound.
+const noService = "no audio service here"
 
 // State is what the radio says of itself (every answer and event).
 type State struct {
 	Revision int    // counts each change within a start
 	Start    string // this start's id
-	State    string // stopped, starting, playing
+	State    string // stopped, waiting (asked, its turn not given yet), starting, playing, paused (by the audio service, back by itself)
 	Station  string // its id
 	Name     string
 	Asked    string // what the person last asked: playing or stopped
@@ -86,6 +92,10 @@ type Plugin struct {
 	elapsed  float64
 	probed   bool
 	clock    time.Time // the last tick's time: its only clock, Nina's (her clock in a test, the car's in the car)
+
+	unmanaged bool     // no audio service (her home): it plays as it is asked
+	held      bool     // its turn asked of the audio service and not given back
+	want      *Station // the station to start once its turn is given
 }
 
 // Start loads its stations.
@@ -119,7 +129,72 @@ func (p *Plugin) Play(words string) error {
 		return errors.New("no station called " + strings.TrimSpace(words) + " on the radio's list")
 	}
 	p.st.Asked, p.st.Warning, p.pick, p.tried = "playing", "", true, 0
-	return p.begin(s)
+	return p.ask(s)
+}
+
+// ask asks the audio service for its turn, then plays s: at once when given, when told (granted) while it waits;
+// refused: nothing plays and the warning says why.
+func (p *Plugin) ask(s Station) error {
+	turn, err := p.focus()
+	if err != nil {
+		p.st.State, p.st.Station, p.st.Name, p.st.Asked = "stopped", "", "", "stopped"
+		p.st.Warning = "The car's audio did not answer."
+		p.changed()
+		return err
+	}
+	p.held = turn != "denied"
+	switch turn {
+	case "granted":
+		return p.begin(s)
+	case "denied":
+		p.st.State, p.st.Station, p.st.Name, p.st.Asked = "stopped", "", "", "stopped"
+		p.st.Warning = "Another source is playing."
+		p.changed()
+		return errors.New("another source is playing")
+	}
+	p.want = &s
+	p.st.State, p.st.Station, p.st.Name = "waiting", s.ID, s.Name
+	p.changed()
+	return nil
+}
+
+// focus is its turn as the audio service answers: granted, waiting, delayed or denied; granted where there is none.
+func (p *Plugin) focus() (string, error) {
+	if p.unmanaged {
+		return "granted", nil
+	}
+	out, err := p.H.Audio("focus", "")
+	if err != nil {
+		if strings.Contains(err.Error(), noService) {
+			p.unmanaged = true
+			return "granted", nil
+		}
+		return "", err
+	}
+	var b [16]byte
+	n, err := p.H.JSON([]byte(out), "state", b[:])
+	if err != nil {
+		return "", err
+	}
+	return string(b[:n]), nil
+}
+
+// tellAudio tells the audio service what it does (an intent, a release); not where there is none. Its refusal is
+// logged: the sound is the service's to mute.
+func (p *Plugin) tellAudio(op, arg string) {
+	if p.unmanaged || !p.held {
+		return
+	}
+	if _, err := p.H.Audio(op, arg); err != nil {
+		p.H.Log("audio " + op + ": " + err.Error())
+	}
+}
+
+// letGo: nothing plays now: the audio service is told so and its turn given back.
+func (p *Plugin) letGo() {
+	p.tellAudio("intent", "stopped")
+	p.tellAudio("release", "")
+	p.held, p.want = false, nil
 }
 
 // Next is the list's next station after the one playing (or the last), past stations set aside; one that will not
@@ -130,6 +205,15 @@ func (p *Plugin) Next() error {
 	}
 	p.left, p.pick, p.tried = p.st.Station, false, 0
 	p.st.Asked, p.st.Warning = "playing", ""
+	if p.want != nil { // still waiting for its turn: the next station waits instead
+		s, ok := p.after(p.st.Station)
+		if !ok {
+			return errors.New("no other station on the list")
+		}
+		p.want, p.st.Station, p.st.Name = &s, s.ID, s.Name
+		p.changed()
+		return nil
+	}
 	return p.onward(p.st.Station)
 }
 
@@ -139,6 +223,7 @@ func (p *Plugin) onward(after string) error {
 		p.st.State, p.st.Station, p.st.Name, p.st.Asked = "stopped", "", "", "stopped"
 		p.st.Warning = "No other station on the list would play."
 		p.m.stop()
+		p.letGo()
 		p.changed()
 		return errors.New("no other station would play")
 	}
@@ -164,9 +249,13 @@ func (p *Plugin) after(id string) (Station, bool) {
 
 func (p *Plugin) begin(s Station) error {
 	p.tried++
+	if p.st.State == "starting" || p.st.State == "playing" {
+		p.tellAudio("intent", "source_changed")
+	}
 	if err := p.m.start(s.URL); err != nil {
 		p.st.State, p.st.Station, p.st.Name = "stopped", "", ""
 		p.st.Warning = plain(err)
+		p.letGo()
 		p.changed()
 		return err
 	}
@@ -180,6 +269,7 @@ func (p *Plugin) begin(s Station) error {
 func (p *Plugin) Stop() error {
 	p.st.Asked = "stopped"
 	err := p.m.stop()
+	p.letGo()
 	p.st.State, p.st.Station, p.st.Name = "stopped", "", ""
 	if err != nil {
 		p.st.Warning = plain(err)
@@ -209,6 +299,7 @@ func (p *Plugin) Tick(now time.Time) {
 			p.silent(&StationError{Why: "did not play"})
 		case st.sounding():
 			p.st.State, p.since = "playing", now
+			p.tellAudio("intent", "playing")
 			p.changed()
 		case st.state == "stop":
 			p.silent(&StationError{Why: "stopped at once"})
@@ -251,6 +342,7 @@ func (p *Plugin) silent(e *StationError) {
 		return
 	}
 	p.m.stop()
+	p.letGo()
 	p.st.State, p.st.Station, p.st.Name, p.st.Asked = "stopped", "", "", "stopped"
 	p.st.Warning = name + ": " + plain(e) + ". Choose another station."
 	p.changed()
@@ -258,6 +350,7 @@ func (p *Plugin) silent(e *StationError) {
 
 // playerGone: the player itself failed; no station is set aside, and the warning names the player.
 func (p *Plugin) playerGone(err error) {
+	p.letGo()
 	p.st.State, p.st.Station, p.st.Name = "stopped", "", ""
 	p.st.Warning = plain(err) + "."
 	p.changed()
@@ -274,6 +367,63 @@ func plain(err error) string {
 		return "The player " + pe.Why
 	}
 	return "The radio could not do it"
+}
+
+// AudioEvent is the audio service's decision (ABI.md: nina_recv kind 7). A live station is stopped when paused and
+// started again when resumed: resuming a live stream would play what it buffered.
+func (p *Plugin) AudioEvent(ev []byte) {
+	var b [16]byte
+	n, err := p.H.JSON(ev, "event", b[:])
+	if err != nil {
+		return
+	}
+	switch string(b[:n]) {
+	case "granted":
+		if p.want != nil {
+			s := *p.want
+			p.want = nil
+			p.begin(s)
+		}
+	case "denied":
+		p.held, p.want = false, nil
+		p.st.State, p.st.Station, p.st.Name, p.st.Asked = "stopped", "", "", "stopped"
+		p.st.Warning = "Another source is playing."
+		p.changed()
+	case "paused":
+		if p.st.State == "starting" || p.st.State == "playing" {
+			p.m.stop()
+			p.tellAudio("intent", "paused")
+			p.st.State = "paused"
+			p.changed()
+		}
+	case "resumed":
+		if p.st.State != "paused" {
+			return
+		}
+		n, _ := p.H.JSON(ev, "resume", b[:])
+		if string(b[:n]) == "true" {
+			if s, ok := byID(p.stations, p.st.Station); ok {
+				p.tried = 0
+				p.begin(s)
+				return
+			}
+		}
+		p.letGo()
+		p.st.State, p.st.Station, p.st.Name, p.st.Asked = "stopped", "", "", "stopped"
+		p.changed()
+	case "lost", "revoked":
+		p.held, p.want = false, nil // its turn is gone already
+		if p.st.State != "stopped" {
+			p.m.stop()
+		}
+		w := "Another source is playing."
+		var why [160]byte
+		if n, err := p.H.JSON(ev, "why", why[:]); err == nil && n > 0 {
+			w = string(why[:n])
+		}
+		p.st.State, p.st.Station, p.st.Name, p.st.Asked, p.st.Warning = "stopped", "", "", "stopped", w
+		p.changed()
+	}
 }
 
 // Snapshot is its state now.

@@ -24,6 +24,28 @@ type fakeMPD struct {
 	opened   int
 	now      time.Time
 	told     []State
+	audio    *fakeAudio // nil: her home, no audio service
+}
+
+// fakeAudio is the audio facility as the plugin host's client answers it.
+type fakeAudio struct {
+	turn  string // focus's answer: granted, waiting, delayed, denied
+	ops   []string
+	stuck bool // the service does not answer
+}
+
+func (f *fakeMPD) Audio(op, arg string) (string, error) {
+	if f.audio == nil {
+		return "", errors.New("audio: " + noService)
+	}
+	if f.audio.stuck {
+		return "", errors.New("audio: the audio service did not answer focus")
+	}
+	f.audio.ops = append(f.audio.ops, strings.TrimSpace(op+" "+arg))
+	if op == "focus" {
+		return `{"state":"` + f.audio.turn + `"}`, nil
+	}
+	return "{}", nil
 }
 
 type event struct {
@@ -397,5 +419,123 @@ func TestQuoteEscapesAndRefusesControlCharacters(t *testing.T) {
 	p.stations = []Station{{ID: "evil", Name: "Evil", URL: "http://x/plays\nclear"}}
 	if err := p.Play("evil"); err == nil || len(f.heard) != 0 {
 		t.Fatalf("a stream with a newline: %v, mpd heard %q", err, f.heard)
+	}
+}
+
+func (f *fakeMPD) ops() string { return strings.Join(f.audio.ops, "|") }
+
+// In the car its turn is asked first: granted, it starts at once and tells the service it plays once heard; the
+// person's stop tells stopped and gives the turn back. At home (no audio service, CONTROL) nothing is asked.
+func TestItAsksForItsTurnInTheCar(t *testing.T) {
+	f := &fakeMPD{audio: &fakeAudio{turn: "granted"}}
+	p := radio(t, f, "ok", "ok")
+	if err := p.Play("a"); err != nil || p.st.State != "starting" {
+		t.Fatalf("play: %v %s", err, p.st.State)
+	}
+	ticks(p, f, 1)
+	if p.st.State != "playing" {
+		t.Fatalf("not heard: %s", p.st.State)
+	}
+	p.Stop()
+	if got := f.ops(); got != "focus|intent playing|intent stopped|release" {
+		t.Fatalf("the service was told %s", got)
+	}
+	h := &fakeMPD{}
+	q := radio(t, h, "ok")
+	if err := q.Play("a"); err != nil || q.st.State != "starting" || !q.unmanaged {
+		t.Fatalf("at home: %v %s", err, q.st.State)
+	}
+	ticks(q, h, 1)
+	q.Stop()
+	if q.st.State != "stopped" {
+		t.Fatal(q.st.State)
+	}
+}
+
+// Not given at once, it waits (state waiting, the station named, nothing sent to the player) and starts when told
+// granted; refused, or the service silent, nothing plays and the warning says why.
+func TestItWaitsForItsTurnAndIsToldWhy(t *testing.T) {
+	f := &fakeMPD{audio: &fakeAudio{turn: "waiting"}}
+	p := radio(t, f, "ok", "ok")
+	p.Play("a")
+	if p.st.State != "waiting" || p.st.Station != "a" || len(f.heard) != 0 {
+		t.Fatalf("waiting: %+v heard %v", p.st, f.heard)
+	}
+	p.AudioEvent([]byte(`{"event":"granted"}`))
+	if p.st.State != "starting" || f.url != "http://x/ok" {
+		t.Fatalf("granted: %+v", p.st)
+	}
+
+	d := &fakeMPD{audio: &fakeAudio{turn: "denied"}}
+	q := radio(t, d, "ok")
+	if err := q.Play("a"); err == nil || q.st.State != "stopped" || q.st.Warning != "Another source is playing." || len(d.heard) != 0 {
+		t.Fatalf("denied: %v %+v", err, q.st)
+	}
+	q.Stop() // a refused turn is not held: nothing given back
+	if d.ops() != "focus" {
+		t.Fatalf("after a refusal the service was told %s", d.ops())
+	}
+	s := &fakeMPD{audio: &fakeAudio{stuck: true}}
+	r := radio(t, s, "ok")
+	if err := r.Play("a"); err == nil || r.st.State != "stopped" || r.st.Warning != "The car's audio did not answer." {
+		t.Fatalf("no answer: %v %+v", err, r.st)
+	}
+}
+
+// Paused by the audio service, a live station is stopped (state paused, station and the person's wish kept) and
+// started again when resumed with resume true; resumed without it, it stays stopped and gives its turn back. A duck
+// changes nothing. Lost: stopped, the service's words as its warning.
+func TestPausedStoppedThenStartedAgain(t *testing.T) {
+	f := &fakeMPD{audio: &fakeAudio{turn: "granted"}}
+	p := radio(t, f, "ok", "ok")
+	p.Play("b")
+	ticks(p, f, 1)
+	p.AudioEvent([]byte(`{"event":"ducked","on":true}`))
+	if p.st.State != "playing" {
+		t.Fatalf("a duck: %s", p.st.State)
+	}
+	p.AudioEvent([]byte(`{"event":"paused"}`))
+	if p.st.State != "paused" || p.st.Station != "b" || p.st.Asked != "playing" || f.state != "stop" {
+		t.Fatalf("paused: %+v mpd %s", p.st, f.state)
+	}
+	p.AudioEvent([]byte(`{"event":"resumed","resume":true}`))
+	if p.st.State != "starting" || f.state != "play" || f.url != "http://x/ok" {
+		t.Fatalf("resumed: %+v", p.st)
+	}
+	ticks(p, f, 1)
+	p.AudioEvent([]byte(`{"event":"paused"}`))
+	p.AudioEvent([]byte(`{"event":"resumed","resume":false}`))
+	if p.st.State != "stopped" || !strings.HasSuffix(f.ops(), "intent paused|intent stopped|release") {
+		t.Fatalf("resumed without resume: %+v %s", p.st, f.ops())
+	}
+	p.Play("a")
+	ticks(p, f, 1)
+	p.AudioEvent([]byte(`{"event":"lost","why":"Another source is playing."}`))
+	if p.st.State != "stopped" || p.st.Warning != "Another source is playing." || f.state != "stop" || p.held {
+		t.Fatalf("lost: %+v", p.st)
+	}
+}
+
+// "next" past a station that gives no sound tells the service the source changed, keeps its turn, and tells playing
+// once one is heard; the person's silent pick lets the turn go.
+func TestNextKeepsItsTurnASilentPickGivesItBack(t *testing.T) {
+	f := &fakeMPD{audio: &fakeAudio{turn: "granted"}}
+	p := radio(t, f, "ok", "dead", "ok")
+	p.Play("a")
+	ticks(p, f, 1)
+	p.Next()
+	ticks(p, f, 3)
+	if p.st.State != "playing" || p.st.Station != "c" {
+		t.Fatalf("next: %+v", p.st)
+	}
+	if got := f.ops(); got != "focus|intent playing|intent source_changed|intent source_changed|intent playing" {
+		t.Fatalf("next told %s", got)
+	}
+	g := &fakeMPD{audio: &fakeAudio{turn: "granted"}}
+	q := radio(t, g, "dead")
+	q.Play("a")
+	ticks(q, g, 2)
+	if q.st.State != "stopped" || g.ops() != "focus|intent stopped|release" {
+		t.Fatalf("a silent pick: %+v %s", q.st, g.ops())
 	}
 }

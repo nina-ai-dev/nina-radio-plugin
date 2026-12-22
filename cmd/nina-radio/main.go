@@ -104,6 +104,16 @@ func ninaUI(n uint32) uint64 {
 	return uint64(ptr(out[:]))<<32 | uint64(len(o))
 }
 
+// nina_recv: its sockets are pulled (sock_recv), so only the audio service's decisions come here (kind 7, id 0).
+//
+//go:wasmexport nina_recv
+func ninaRecv(id, kind, n uint32) uint64 {
+	if kind == 7 && int(n) <= len(in) {
+		p.AudioEvent(in[:n])
+	}
+	return answer(nil)
+}
+
 // Nina's facilities (those it uses).
 
 //go:wasmimport nina sock_open
@@ -129,6 +139,9 @@ func hostJSON(docP, docN, pathP, pathN, outP, outCap uint32) int32
 
 //go:wasmimport nina clock
 func hostClock(outP, outCap uint32) int32
+
+//go:wasmimport nina audio
+func hostAudio(opP, opN, argP, argN, outP, outCap uint32) int32
 
 type host struct{}
 
@@ -178,6 +191,16 @@ func (host) JSON(doc []byte, path string, o []byte) (int, error) {
 		return 0, errors.New(string(o[:min(int(-n), len(o))]))
 	}
 	return int(n), nil
+}
+
+func (host) Audio(op, arg string) (string, error) {
+	n := hostAudio(sptr(op), uint32(len(op)), sptr(arg), uint32(len(arg)), ptr(sbuf[:]), uint32(len(sbuf)))
+	runtime.KeepAlive(op)
+	runtime.KeepAlive(arg)
+	if n < 0 {
+		return "", errors.New(string(sbuf[:min(int(-n), len(sbuf))]))
+	}
+	return string(sbuf[:n]), nil
 }
 
 func (host) Log(line string) { hostLog(sptr(line), uint32(len(line))); runtime.KeepAlive(line) }

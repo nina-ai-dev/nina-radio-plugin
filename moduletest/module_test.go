@@ -129,7 +129,7 @@ type radio struct {
 	clock func() time.Time
 }
 
-func load(t *testing.T, services map[string]string) *radio {
+func load(t *testing.T, services map[string]string, audio ...wasmplug.Audio) *radio {
 	t.Helper()
 	r := &radio{now: time.Unix(1_800_000_000, 0)}
 	cfg := wasmplug.Config{Name: "radio", Data: t.TempDir(), Tick: -1, Log: &r.log, Services: services,
@@ -140,6 +140,9 @@ func load(t *testing.T, services map[string]string) *radio {
 			r.mu.Unlock()
 			return nil
 		}}
+	if len(audio) > 0 { // the car's: its own plugin host, interpreted
+		cfg.Audio, cfg.Interpret = audio[0], true
+	}
 	p, err := wasmplug.Load(context.Background(), wasm, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -266,5 +269,79 @@ func TestASilentPickIsWarnedThroughTheRuntime(t *testing.T) {
 	if s["state"] != "stopped" || !strings.Contains(s["warning"].(string), "gave no sound in 8 seconds") ||
 		strings.Contains(s["warning"].(string), "http") {
 		t.Fatalf("8 s in: %v", s)
+	}
+}
+
+// carAudio is the plugin host's audio client as the module sees it: its turn waits until told.
+type carAudio struct {
+	mu  sync.Mutex
+	ops []string
+}
+
+func (a *carAudio) Do(_ context.Context, op, arg string) (string, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.ops = append(a.ops, strings.TrimSpace(op+" "+arg))
+	if op == "focus" {
+		return `{"state":"waiting"}`, nil
+	}
+	return "{}", nil
+}
+
+// Through the runtime in the car: the station waits for its turn, starts when granted, is stopped on mpd when paused
+// and started again when resumed, and the person's stop gives its turn back. The time from the paused event to mpd's
+// stop is measured over 20 pauses (the audio service mutes what has not paused within 1 s).
+func TestTheModuleTakesItsTurnInTheCar(t *testing.T) {
+	f := &mpd{}
+	a := &carAudio{}
+	r := load(t, map[string]string{"mpd": f.serve(t)}, a)
+	ctx := context.Background()
+	if _, err := r.tool(t, "radio_play", `{"station": "Swiss Jazz"}`); err != nil {
+		t.Fatal(err)
+	}
+	if s := r.state(t); s["state"] != "waiting" || s["station"] != "swiss-jazz" {
+		t.Fatalf("before its turn: %v", s)
+	}
+	if err := r.p.AudioEvent(ctx, []byte(`{"event":"granted"}`)); err != nil {
+		t.Fatal(err)
+	}
+	r.ticks(t, 1)
+	if s := r.state(t); s["state"] != "playing" {
+		t.Fatalf("granted: %v", s)
+	}
+	var worst, total time.Duration
+	for i := 0; i < 20; i++ {
+		at := time.Now()
+		if err := r.p.AudioEvent(ctx, []byte(`{"event":"paused"}`)); err != nil {
+			t.Fatal(err)
+		}
+		d := time.Since(at)
+		f.mu.Lock()
+		stopped := f.state == "stop"
+		f.mu.Unlock()
+		if s := r.state(t); s["state"] != "paused" || !stopped {
+			t.Fatalf("paused: %v, mpd stopped %v", s, stopped)
+		}
+		total += d
+		worst = max(worst, d)
+		r.p.AudioEvent(ctx, []byte(`{"event":"resumed","resume":true}`))
+		r.ticks(t, 1)
+		if s := r.state(t); s["state"] != "playing" {
+			t.Fatalf("resumed: %v", s)
+		}
+	}
+	t.Logf("paused to mpd stopped: mean %v, worst %v over 20 (on this machine, interpreted as its plugin host runs it)", total/20, worst)
+	if worst > time.Second {
+		t.Fatalf("a pause took %v, past the audio service's 1 s", worst)
+	}
+	r.tool(t, "radio_stop", `{}`)
+	a.mu.Lock()
+	ops := strings.Join(a.ops, "|")
+	a.mu.Unlock()
+	if !strings.HasPrefix(ops, "focus|intent playing|intent paused|intent source_changed") && !strings.HasPrefix(ops, "focus|intent playing|intent paused|intent playing") {
+		t.Fatalf("the service was told %s", ops)
+	}
+	if !strings.HasSuffix(ops, "intent stopped|release") {
+		t.Fatalf("the stop told %s", ops)
 	}
 }

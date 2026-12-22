@@ -12,7 +12,7 @@ import (
 )
 
 // Wait is how long one answer of mpd is waited for (ms).
-const Wait = 3000
+const Wait = 800 // under the audio service's 1 s to pause: an event waits for a call stuck on mpd
 
 // PlayerError is the player's own failure (not reached, not an MPD, refused): it says nothing of the station.
 type PlayerError struct{ Why string }
